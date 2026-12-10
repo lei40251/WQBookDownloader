@@ -4,6 +4,13 @@ const sleep = (ms) => new Promise((res) => setTimeout(res, ms));
 
 // 创建文件夹
 const fs = require("fs");
+const path = require("path");
+
+// 站点域名：默认通用域名；校园机构账号需要填写 lib-xxx.wqxuetang.com
+var wq_domain = "wqbook.wqxuetang.com";
+
+// 仅生成 PDF 模式：node WQBookDownloader.js --pdf-only [bid]
+const PDF_ONLY = process.argv.includes("--pdf-only");
 
 // 保存登录状态
 async function saveLoginState(page) {
@@ -13,12 +20,70 @@ async function saveLoginState(page) {
     console.log("登录状态已保存");
 }
 
+// 下载封面图片（封面不在 .page-img-box 序列中，需单独获取）
+// 直接下载 OSS 原图，保存为真正的 JPEG，避免跨画布转 PNG 因跨域失败
+async function downloadCover(page, dir) {
+    const coverPath = `${dir}/image0.jpg`;
+    if (fs.existsSync(coverPath)) {
+        console.log("封面图片已存在，跳过");
+        return;
+    }
+    const src = await page.$eval(".book-cover img", (el) => el.src).catch(() => null);
+    if (!src) {
+        console.log("未找到封面图片元素");
+        return;
+    }
+    const https = require("https");
+    await new Promise((resolve) => {
+        https
+            .get(src, (res) => {
+                if (res.statusCode !== 200) {
+                    res.resume();
+                    console.log("封面下载失败，状态码:", res.statusCode);
+                    resolve();
+                    return;
+                }
+                const file = fs.createWriteStream(coverPath);
+                res.pipe(file);
+                file.on("finish", () => {
+                    file.close();
+                    console.log("封面图片已保存:", coverPath);
+                    resolve();
+                });
+            })
+            .on("error", (e) => {
+                console.log("封面下载失败:", e.message);
+                resolve();
+            });
+    });
+}
+
+// 查询服务端阅读权益
+async function checkReadingAccess(page, bid) {
+    const url = `https://${wq_domain}/v1/read/initread?bid=${bid}`;
+    const data = await page.evaluate(async (u) => {
+        try {
+            const r = await fetch(u, { credentials: "include" });
+            return await r.json();
+        } catch (e) {
+            return null;
+        }
+    }, url);
+    return data?.data ?? null;
+}
+
 // 加载登录状态
 async function loadLoginState(page) {
     // 检查是否有保存的 cookies
     if (fs.existsSync("./cookies.json")) {
         const cookies = JSON.parse(fs.readFileSync("./cookies.json"));
-        await page.setCookie(...cookies);
+        // expires:-1 表示会话 cookie；传给 setCookie 时省略该字段，避免被当作已过期
+        const normalizedCookies = cookies.map((c) => {
+            const item = { ...c };
+            if (item.expires === -1) delete item.expires;
+            return item;
+        });
+        await page.setCookie(...normalizedCookies);
         console.log("已加载 cookies");
         return true;
     }
@@ -54,12 +119,138 @@ const LAUNCH_USE_NEW_COOKIES = 2;
 
 var launchFlag = LAUNCH_USE_OLD_COOKIES;
 
+// 从已有图片生成 PDF 并添加目录（供完整流程与 --pdf-only 共用）
+async function buildPdfAndToc(bid, bookName, dir, forceRebuild = false) {
+    const { PDFDocument } = require("pdf-lib");
+    const { spawnSync } = require("child_process");
+
+    const imagesDir = dir.startsWith(path.sep) || /^[A-Za-z]:/.test(dir) ? dir : path.join(__dirname, dir);
+    const outputPdfPath = `${bid}_${bookName}.pdf`;
+    const outputPdfPath2 = `${bid}_${bookName}_toc.pdf`;
+    const catalogPath = path.join(imagesDir, "catalog.json");
+
+    if (!fs.existsSync(catalogPath)) {
+        console.error("目录文件不存在，无法添加目录:", catalogPath);
+        return;
+    }
+
+    if (forceRebuild || !fs.existsSync(outputPdfPath)) {
+        console.log("开始生成PDF...");
+        const pdfDoc = await PDFDocument.create();
+        const files = fs.readdirSync(imagesDir).filter((file) => /\.(png|jpe?g)$/i.test(file));
+        files.sort((a, b) => {
+            const numA = parseInt(a.match(/\d+/)[0], 10);
+            const numB = parseInt(b.match(/\d+/)[0], 10);
+            return numA - numB;
+        });
+
+        for (const file of files) {
+            const filePath = path.join(imagesDir, file);
+            const imageBytes = fs.readFileSync(filePath);
+            const image = /\.jpe?g$/i.test(file)
+                ? await pdfDoc.embedJpg(imageBytes)
+                : await pdfDoc.embedPng(imageBytes);
+            const imagePage = pdfDoc.addPage([image.width, image.height]);
+            imagePage.drawImage(image, {
+                x: 0,
+                y: 0,
+                width: image.width,
+                height: image.height,
+            });
+        }
+        fs.writeFileSync(outputPdfPath, await pdfDoc.save());
+        console.log(`成功生成 ${outputPdfPath}（${files.length} 页）`);
+    } else {
+        console.log("PDF 已存在，跳过生成基础 PDF");
+    }
+
+    const venvPython = path.join(__dirname, ".venv", "Scripts", "python.exe");
+    const pythonExe = fs.existsSync(venvPython) ? venvPython : "python";
+    const result = spawnSync(
+        pythonExe,
+        [path.join(__dirname, "add_toc.py"), outputPdfPath, catalogPath, outputPdfPath2],
+        { cwd: __dirname, encoding: "utf8" }
+    );
+    if (result.error || result.status !== 0) {
+        console.error("添加目录失败:", (result.stderr || result.error?.message || "").trim());
+        return;
+    }
+    console.log(`最终 PDF 已生成: ${outputPdfPath2}`);
+}
+
+// --pdf-only：从已存在的图片目录直接生成 PDF
+async function runPdfOnly() {
+    console.log("=== 仅生成 PDF 模式（不启动浏览器、不下载图片）===");
+    let dirs = fs
+        .readdirSync(__dirname, { withFileTypes: true })
+        .filter((e) => e.isDirectory() && e.name.endsWith("_images"))
+        .map((e) => e.name);
+    if (dirs.length === 0) {
+        console.error("未找到任何 *_images 图片目录，无法生成 PDF。");
+        return;
+    }
+
+    // 若传入 bid 参数则按 bid 筛选
+    const argBid = process.argv.find((a) => /^\d+$/.test(a));
+    if (argBid) {
+        dirs = dirs.filter((name) => name.startsWith(`${argBid}_`));
+        if (dirs.length === 0) {
+            console.error(`未找到 bid=${argBid} 对应的图片目录。`);
+            return;
+        }
+    }
+
+    if (dirs.length > 1) {
+        console.log("检测到多个图片目录，请通过 bid 指定：node WQBookDownloader.js --pdf-only <bid>");
+        dirs.forEach((d) => console.log("  -", d));
+        return;
+    }
+
+    const dirName = dirs[0];
+    const match = dirName.match(/^(\d+)_(.*)_images$/);
+    if (!match) {
+        console.error("目录名格式无法解析:", dirName);
+        return;
+    }
+    const bid = match[1];
+    const bookName = match[2];
+    const imagesDir = path.join(__dirname, dirName);
+    const images = fs
+        .readdirSync(imagesDir)
+        .filter((f) => /\.(png|jpe?g)$/i.test(f));
+    console.log(`图片目录: ${dirName}，共 ${images.length} 张图片`);
+    if (!fs.existsSync(path.join(imagesDir, "catalog.json"))) {
+        console.error("缺少 catalog.json，无法添加目录。请先正常跑一次脚本生成目录文件。");
+        return;
+    }
+
+    await buildPdfAndToc(bid, bookName, imagesDir, true);
+}
+
 (async () => {
     console.log("WARNING: 注意，本程序仅用于学习交流，禁止用于商业用途。");
+
+    if (PDF_ONLY) {
+        await runPdfOnly();
+        rl.close();
+        return;
+    }
 
     let browser = undefined;
     let page = undefined;
     let bookName = undefined;
+
+    // 校园机构账号需要填写机构域名，例如 lib-ustc.wqxuetang.com
+    const domainAnswer = await new Promise((resolve) => {
+        rl.question(
+            `是否使用校园机构账号？回车跳过（默认 ${wq_domain}）；否则请输入机构域名，例如 lib-ustc.wqxuetang.com：`,
+            (answer) => resolve(answer)
+        );
+    });
+    if (domainAnswer.trim() !== "") {
+        wq_domain = domainAnswer.trim();
+    }
+    console.log("使用域名: ", wq_domain);
 
     // 输入bid
     const bid = await new Promise((resolve) => {
@@ -92,7 +283,7 @@ var launchFlag = LAUNCH_USE_OLD_COOKIES;
                 width: 375,
                 height: 667,
             });
-            await innerPage.goto(`https://wqbook.wqxuetang.com/deep/m/read/pdf?bid=${bid}`);
+            await innerPage.goto(`https://${wq_domain}/deep/m/read/pdf?bid=${bid}`);
 
             // 自动化操作
             // console.log("请点击右上角书签，完成登录操作。");
@@ -127,7 +318,7 @@ var launchFlag = LAUNCH_USE_OLD_COOKIES;
             while (true) {
                 await sleep(2000);
                 const url = innerPage.url();
-                if (url.startsWith("https://wqbook.wqxuetang.com/deep/m/read/pdf")) {
+                if (url.startsWith(`https://${wq_domain}/deep/m/read/pdf`)) {
                     break;
                 }
             }
@@ -156,7 +347,7 @@ var launchFlag = LAUNCH_USE_OLD_COOKIES;
             }
 
             // 访问目标网页
-            await innerPage.goto(`https://wqbook.wqxuetang.com/deep/m/read/pdf?bid=${bid}`);
+            await innerPage.goto(`https://${wq_domain}/deep/m/read/pdf?bid=${bid}`);
             console.log("访问目标网页成功");
 
             let answer = "y";
@@ -215,7 +406,56 @@ var launchFlag = LAUNCH_USE_OLD_COOKIES;
         fs.mkdirSync(dir);
     }
 
+    // 下载封面（目录第一项即"封面"，但页面容器序列中并不包含它）
+    await downloadCover(page, dir);
+
+    // 查询服务端权益：canread=0 表示当前会话无阅读权限
+    const access = await checkReadingAccess(page, bid);
+    if (access) {
+        console.log(
+            `服务端权益：canread=${access.canread}，可读页数=${access.canreadpages}/${access.pages}，uid=${access.uid ?? "null"}`
+        );
+        if (access.canread === 0) {
+            console.log(
+                "当前登录态未获得阅读授权。请重新登录购书账号（运行时对 cookies 提示输入 n），确认账号与购书账号一致。"
+            );
+        }
+    }
+
     // totalPageNum = 1; // 测试用
+
+    // 站点已改用 .page-img-box + index 属性；保留旧选择器兼容
+    async function findPageElement(pageNum) {
+        const legacy = await page.$(`#pageImgBox${pageNum}`);
+        if (legacy) return legacy;
+
+        const handle = await page.evaluateHandle((num) => {
+            const boxes = [...document.querySelectorAll(".page-img-box")];
+            return (
+                boxes.find((b) => b.getAttribute("index") === String(num)) ||
+                boxes[num - 1] ||
+                null
+            );
+        }, pageNum);
+        return handle.asElement();
+    }
+
+    // 提前识别试读权限，避免误报为登录失效
+    const accessInfo = await page.evaluate(() => ({
+        trial:
+            document.body.innerText.includes("试读已结束") ||
+            document.body.innerText.includes("购买此电子书"),
+        renderedPages: document.querySelectorAll(".page-img-box").length,
+    }));
+    if (accessInfo.renderedPages > 0 && accessInfo.renderedPages < totalPageNum) {
+        console.log(
+            `警告：当前页面仅渲染 ${accessInfo.renderedPages}/${totalPageNum} 页，通常是试读权限或账号/域名不匹配。`
+        );
+        console.log(
+            "若您已购买，请确认：1) 登录的是购书账号；2) 校园机构账号需输入机构域名；3) 可重新登录后再试。"
+        );
+    }
+
     // 保存登录状态
     for (let pageNum = 1; pageNum <= totalPageNum; pageNum++) {
         // 检查图片是否已经存在
@@ -227,36 +467,58 @@ var launchFlag = LAUNCH_USE_OLD_COOKIES;
 
         console.log(`开始截图第 ${pageNum}/${totalPageNum} 页`);
 
-        // 滚动到 #pageImgBox1 元素
-        const result = await page.evaluate((pageNum) => {
-            const element = document.querySelector(`#pageImgBox${pageNum}`);
-            if (element) {
-                element.scrollIntoView({ behavior: "instant", block: "center", inline: "nearest" });
-                return `滚动到第 ${pageNum} 页`;
-            } else {
-                return `未找到第 ${pageNum} 页指定的元素`;
-            }
-        }, pageNum);
-        console.log(result);
-
-        // 选择 id="pageImgBox1" 的元素
-        const element = await page.$(`#pageImgBox${pageNum}`);
-
-        if (element) {
-            // 等待元素内的 uni-view 标签中的 uni-image 标签出现
-            await page.waitForSelector(`#pageImgBox${pageNum} uni-view uni-image`);
-            await sleep(2000);
-            // 截图该元素并保存为 image.png
-            await element.screenshot({ path: `${dir}/image${pageNum}.png` });
-            console.log(`第 ${pageNum} 页截图保存成功`);
-        } else {
+        // 滚动到目标页容器（兼容新旧选择器）
+        const element = await findPageElement(pageNum);
+        if (!element) {
             console.log(`未找到第 ${pageNum} 页指定的元素`);
-            console.log("可能您未购买该电子书，或者登录状态已失效。如果您已购买，请重新登录。");
-
-            browser.close();
+            console.log("原因可能是页面尚未渲染、选择器再次变更，或当前账号仅有试读权限。");
+            await browser.close();
             rl.close();
             return;
         }
+
+        await element.evaluate((e) =>
+            e.scrollIntoView({ behavior: "instant", block: "center", inline: "nearest" })
+        );
+        console.log(`已滚动到第 ${pageNum} 页`);
+
+        // 等待高清分片图片加载完成（新版 DOM：.plg 下 6 个 img 分片）
+        // 第 1 页是“封面”占位容器，没有分片图，快速跳过
+        let loaded = false;
+        let emptyContainer = false;
+        for (let attempt = 0; attempt < 40; attempt++) {
+            const status = await element.evaluate((e) => {
+                const imgs = [...e.querySelectorAll(".plg img")];
+                if (imgs.length === 0) {
+                    return {
+                        loaded: !!e.querySelector("uni-view uni-image img, uni-image"),
+                        empty: true,
+                    };
+                }
+                return {
+                    loaded:
+                        imgs.length >= 6 &&
+                        imgs.every((img) => img.complete && img.naturalWidth > 0),
+                    empty: false,
+                };
+            });
+            loaded = status.loaded;
+            emptyContainer = status.empty;
+            if (loaded || (emptyContainer && attempt >= 8)) break;
+            await sleep(500);
+        }
+        if (!loaded) {
+            console.log(
+                emptyContainer
+                    ? `第 ${pageNum} 页为无图占位容器（封面项），跳过`
+                    : `第 ${pageNum} 页图片加载超时，跳过该页`
+            );
+            continue;
+        }
+        await sleep(1200);
+
+        await element.screenshot({ path: `${dir}/image${pageNum}.png` });
+        console.log(`第 ${pageNum} 页截图保存成功`);
     }
 
     // 读取电子书的目录文件
@@ -266,7 +528,7 @@ var launchFlag = LAUNCH_USE_OLD_COOKIES;
         console.log("目录文件已存在，跳过下载目录文件步骤");
     } else {
         console.log("下载目录文件...");
-        const catalogUrl = `https://wqbook.wqxuetang.com/deep/book/v1/catatree?bid=${bid}`;
+        const catalogUrl = `https://${wq_domain}/deep/book/v1/catatree?bid=${bid}`;
         const response = await page.goto(catalogUrl);
         const catalogData = await response.json();
 
@@ -279,107 +541,9 @@ var launchFlag = LAUNCH_USE_OLD_COOKIES;
     await browser.close();
 
     // -------------------------------------------
-    // 将图片合成PDF
+    // 将图片合成PDF并添加目录
     // -------------------------------------------
-    // npm install pdf-lib pdf-outline
-    const { PDFDocument, rgb } = require("pdf-lib");
-    const path = require("path");
-
-    const imagesDir = dir;
-    const outputPdfPath = `./${bid}_${bookName}.pdf`;
-
-    async function imagesToPdf() {
-        const pdfDoc = await PDFDocument.create();
-
-        // -------------------------------------------
-        // 处理图片
-        // -------------------------------------------
-        // 获取./images文件夹中所有文件
-        const files = fs.readdirSync(imagesDir).filter((file) => file.endsWith(".png"));
-
-        // 将文件名按照pageNum排序
-        files.sort((a, b) => {
-            const numA = parseInt(a.match(/\d+/)[0], 10);
-            const numB = parseInt(b.match(/\d+/)[0], 10);
-            return numA - numB;
-        });
-
-        for (let file of files) {
-            console.log(`正在处理 ${file}...`);
-            const filePath = path.join(imagesDir, file);
-            const imageBytes = fs.readFileSync(filePath);
-            const image = await pdfDoc.embedPng(imageBytes);
-            const imagePage = pdfDoc.addPage([image.width, image.height]);
-
-            imagePage.drawImage(image, {
-                x: 0,
-                y: 0,
-                width: image.width,
-                height: image.height,
-            });
-        }
-
-        // // -------------------------------------------
-        // // 处理PDF目录
-        // // -------------------------------------------
-        // // 递归函数，用于将 JSON 的目录结构转换为 PDF 大纲
-        // function addOutlineItems(outline, children) {
-        //     if (children && children.length) {
-        //         children.forEach((item) => {
-        //             const outlineItem = outline.addItem({
-        //                 title: item.label,
-        //                 pageNumber: parseInt(item.pnum) - 1, // 注意页码从 0 开始
-        //             });
-        //             if (item.children) {
-        //                 addOutlineItems(outlineItem, item.children);
-        //             }
-        //         });
-        //     }
-        // }
-        // const outline = pdfOutline(pdfDoc);
-        // addOutlineItems(outline, catalogData);
-
-        // 保存PDF到文件系统
-        console.log("正在保存PDF...");
-        const pdfBytes = await pdfDoc.save();
-        fs.writeFileSync(outputPdfPath, pdfBytes);
-
-        console.log(`成功生成${outputPdfPath}`);
-    }
-
-    // 检测是否存在PDF
-    if (fs.existsSync(outputPdfPath)) {
-        console.log("PDF文件已存在，跳过生成PDF步骤");
-    } else {
-        console.log("开始生成PDF...");
-        imagesToPdf().catch((err) => console.error("Error: ", err));
-    }
-
-    const { exec } = require("child_process");
-
-    // 指定 Python 脚本和工作目录路径
-    const scriptPath = path.join(__dirname, "add_toc.py");
-    const workDir = __dirname;
-    const outputPdfPath2 = `./${bid}_${bookName}_toc.pdf`;
-
-    // 运行 Python 脚本
-    exec(
-        `python ${scriptPath} "${outputPdfPath}" "${dir}/catalog.json" "${outputPdfPath2}"`,
-        { cwd: workDir },
-        (error, stdout, stderr) => {
-            if (error) {
-                console.error(`Error executing script: ${error.message}`);
-                return;
-            }
-
-            if (stderr) {
-                console.error(`Script error output: ${stderr}`);
-                return;
-            }
-
-            console.log(`Updated PDF saved to: ${outputPdfPath2}`);
-        }
-    );
+    await buildPdfAndToc(bid, bookName, dir, false);
 
     // 关闭 readline 接口
     rl.close();
