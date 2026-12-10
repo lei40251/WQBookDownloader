@@ -31,6 +31,19 @@ function getPageFormat() {
 }
 const PAGE_FORMAT = getPageFormat();
 
+// PDF 图片压缩质量：通过 --quality 指定（1-100，默认 85）。值越小体积越小但画质略降。
+function getQuality() {
+    const arg = process.argv.find((a) => a.startsWith("--quality="));
+    if (!arg) return 85;
+    const value = parseInt(arg.split("=")[1], 10);
+    if (!Number.isFinite(value) || value < 1 || value > 100) {
+        console.warn("无效的质量参数，使用默认 85");
+        return 85;
+    }
+    return value;
+}
+const PDF_QUALITY = getQuality();
+
 // 保存登录状态
 async function saveLoginState(page) {
     // 获取所有 cookies
@@ -169,79 +182,42 @@ const LAUNCH_USE_NEW_COOKIES = 2;
 
 var launchFlag = LAUNCH_USE_OLD_COOKIES;
 
-// 从已有图片生成 PDF 并添加目录（供完整流程与 --pdf-only 共用）
+// 从已有图片生成 PDF（JPEG 压缩 + 开本 + 目录），供完整流程与 --pdf-only 共用
 async function buildPdfAndToc(bid, bookName, dir, forceRebuild = false) {
-    const { PDFDocument } = require("pdf-lib");
     const { spawnSync } = require("child_process");
 
     const imagesDir = dir.startsWith(path.sep) || /^[A-Za-z]:/.test(dir) ? dir : path.join(__dirname, dir);
-    const outputPdfPath = `${bid}_${bookName}.pdf`;
-    const outputPdfPath2 = `${bid}_${bookName}_toc.pdf`;
+    const outputPdfPath = `${bid}_${bookName}_toc.pdf`;
     const catalogPath = path.join(imagesDir, "catalog.json");
 
     if (!fs.existsSync(catalogPath)) {
         console.error("目录文件不存在，无法添加目录:", catalogPath);
         return;
     }
-
-    if (forceRebuild || !fs.existsSync(outputPdfPath)) {
-        console.log("开始生成PDF...");
-        const pdfDoc = await PDFDocument.create();
-        const files = fs.readdirSync(imagesDir).filter((file) => /\.(png|jpe?g)$/i.test(file));
-        files.sort((a, b) => {
-            const numA = parseInt(a.match(/\d+/)[0], 10);
-            const numB = parseInt(b.match(/\d+/)[0], 10);
-            return numA - numB;
-        });
-
-        for (const file of files) {
-            const filePath = path.join(imagesDir, file);
-            const imageBytes = fs.readFileSync(filePath);
-            const image = /\.jpe?g$/i.test(file)
-                ? await pdfDoc.embedJpg(imageBytes)
-                : await pdfDoc.embedPng(imageBytes);
-            // 计算页面尺寸（pt）
-            let pageWidth;
-            let pageHeight;
-            if (PAGE_FORMAT) {
-                // 指定开本：毫米换算为 pt（1mm = 72/25.4 pt）
-                pageWidth = (PAGE_FORMAT[0] / 25.4) * 72;
-                pageHeight = (PAGE_FORMAT[1] / 25.4) * 72;
-            } else {
-                // source：按 300 DPI 换算，保留图片原始比例
-                pageWidth = (image.width / 300) * 72;
-                pageHeight = (image.height / 300) * 72;
-            }
-            const imagePage = pdfDoc.addPage([pageWidth, pageHeight]);
-            // 图片等比缩放居中，避免变形；留白来自开本与图片比例的微小差异
-            const scale = Math.min(pageWidth / image.width, pageHeight / image.height);
-            const drawWidth = image.width * scale;
-            const drawHeight = image.height * scale;
-            imagePage.drawImage(image, {
-                x: (pageWidth - drawWidth) / 2,
-                y: (pageHeight - drawHeight) / 2,
-                width: drawWidth,
-                height: drawHeight,
-            });
-        }
-        fs.writeFileSync(outputPdfPath, await pdfDoc.save());
-        console.log(`成功生成 ${outputPdfPath}（${files.length} 页）`);
-    } else {
-        console.log("PDF 已存在，跳过生成基础 PDF");
+    if (!forceRebuild && fs.existsSync(outputPdfPath)) {
+        console.log(`最终 PDF 已存在，跳过生成: ${outputPdfPath}`);
+        return;
     }
 
     const venvPython = path.join(__dirname, ".venv", "Scripts", "python.exe");
     const pythonExe = fs.existsSync(venvPython) ? venvPython : "python";
+    const scriptPath = path.join(__dirname, "make_pdf.py");
+    const formatName = PAGE_FORMAT ? `${PAGE_FORMAT[0]}x${PAGE_FORMAT[1]}` : "source";
+
+    console.log(`开始生成 PDF（开本 ${formatName}，JPEG 质量 ${PDF_QUALITY}）...`);
     const result = spawnSync(
         pythonExe,
-        [path.join(__dirname, "add_toc.py"), outputPdfPath, catalogPath, outputPdfPath2],
+        [scriptPath, imagesDir, outputPdfPath, catalogPath,
+         "--format", formatName, "--quality", String(PDF_QUALITY)],
         { cwd: __dirname, encoding: "utf8" }
     );
     if (result.error || result.status !== 0) {
-        console.error("添加目录失败:", (result.stderr || result.error?.message || "").trim());
+        console.error("生成 PDF 失败:", (result.stderr || result.error?.message || "").trim());
         return;
     }
-    console.log(`最终 PDF 已生成: ${outputPdfPath2}`);
+    if (result.stdout) console.log(result.stdout.trim());
+    const mb = (fs.statSync(outputPdfPath).size / 1024 / 1024).toFixed(1);
+    console.log(`最终 PDF 已生成: ${outputPdfPath} (${mb} MB)`);
 }
 
 // --pdf-only：从已存在的图片目录直接生成 PDF
