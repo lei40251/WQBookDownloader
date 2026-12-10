@@ -8,15 +8,13 @@ WQBookDownloader 项目旨在自动化下载文泉书局的***已付费电子书
 
 > #### 如果您使用个人账户
 >
-> 请确保您购买了该电子书，否则，只能下载前30页的预览内容，无法下载完整电子书。
->
-> 如果您未购买该电子书，代码依然会下载前文泉书局提供的30页的内容，但不会生成PDF文件。
+> 请确保您购买了该电子书，否则只能下载前 30 页的预览内容，无法下载完整电子书。
 >
 > #### 如果您使用校园机构账户，并且能够在网页端查看到完整电子书
 >
-> 请查看您网页的URL是否具有学校特定的域名前缀，例如：`lib-xxx.wqxuetang` 。
+> 请查看您网页的 URL 是否具有学校特定的域名前缀，例如：`lib-xxx.wqxuetang.com`。
 >
-> 如果是，则需要修改 js 文件中硬编码的URL前缀。
+> 运行时在"是否使用校园机构账号"提示处输入该完整机构域名即可，无需再手动修改 JS 文件中的硬编码 URL。
 >
 > 详细信息可查看 @RessMatthew 提供的信息 [issue #1](https://github.com/Qalxry/WQBookDownloader/issues/1) 。
 >
@@ -47,7 +45,7 @@ WQBookDownloader 项目旨在自动化下载文泉书局的***已付费电子书
 1. 克隆本仓库：
 
    ```bash
-   git clone https://github.com/Qalxry/WQBookDownloader.git
+   git clone https://github.com/lei40251/WQBookDownloader.git
    cd WQBookDownloader
    ```
 
