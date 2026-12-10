@@ -40,16 +40,35 @@ async function saveLoginState(page) {
 }
 
 // 下载封面图片（封面不在 .page-img-box 序列中，需单独获取）
-// 直接下载 OSS 原图，保存为真正的 JPEG，避免跨画布转 PNG 因跨域失败
-async function downloadCover(page, dir) {
+// 优先从 initread 接口的 coverurl 获取（页面 DOM 中的 .book-cover 已被站点移除）
+async function downloadCover(page, dir, bid) {
     const coverPath = `${dir}/image0.jpg`;
     if (fs.existsSync(coverPath)) {
         console.log("封面图片已存在，跳过");
         return;
     }
-    const src = await page.$eval(".book-cover img", (el) => el.src).catch(() => null);
+
+    // 1) 从服务端 initread 接口获取封面地址
+    let src = null;
+    if (bid) {
+        const url = `https://${wq_domain}/v1/read/initread?bid=${bid}`;
+        src = await page.evaluate(async (u) => {
+            try {
+                const r = await fetch(u, { credentials: "include" });
+                const data = await r.json();
+                return data?.data?.coverurl ?? null;
+            } catch (e) {
+                return null;
+            }
+        }, url);
+    }
+
+    // 2) 兜底：旧版页面 DOM 中的封面元素
     if (!src) {
-        console.log("未找到封面图片元素");
+        src = await page.$eval(".book-cover img", (el) => el.src).catch(() => null);
+    }
+    if (!src) {
+        console.log("未找到封面地址（initread.coverurl 与 .book-cover 均不可用）");
         return;
     }
     const https = require("https");
@@ -446,7 +465,7 @@ async function runPdfOnly() {
     }
 
     // 下载封面（目录第一项即"封面"，但页面容器序列中并不包含它）
-    await downloadCover(page, dir);
+    await downloadCover(page, dir, bid);
 
     // 查询服务端权益：canread=0 表示当前会话无阅读权限
     const access = await checkReadingAccess(page, bid);
