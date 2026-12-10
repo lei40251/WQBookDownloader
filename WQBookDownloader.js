@@ -42,8 +42,10 @@ async function saveLoginState(page) {
 // 下载封面图片（封面不在 .page-img-box 序列中，需单独获取）
 // 优先从 initread 接口的 coverurl 获取（页面 DOM 中的 .book-cover 已被站点移除）
 async function downloadCover(page, dir, bid) {
-    const coverPath = `${dir}/image0.jpg`;
-    if (fs.existsSync(coverPath)) {
+    // 封面可能是 JPEG 也可能是 PNG（OSS 原图返回 PNG），按实际格式决定扩展名
+    const jpgPath = `${dir}/image0.jpg`;
+    const pngPath = `${dir}/image0.png`;
+    if (fs.existsSync(jpgPath) || fs.existsSync(pngPath)) {
         console.log("封面图片已存在，跳过");
         return;
     }
@@ -71,6 +73,10 @@ async function downloadCover(page, dir, bid) {
         console.log("未找到封面地址（initread.coverurl 与 .book-cover 均不可用）");
         return;
     }
+    // coverurl 通常带 !wqb 缩略图后缀（546x753），去掉后为原图（1438x1983）
+    if (src.includes("!wqb")) {
+        src = src.replace(/!wqb.*$/, "");
+    }
     const https = require("https");
     await new Promise((resolve) => {
         https
@@ -81,11 +87,14 @@ async function downloadCover(page, dir, bid) {
                     resolve();
                     return;
                 }
-                const file = fs.createWriteStream(coverPath);
-                res.pipe(file);
-                file.on("finish", () => {
-                    file.close();
-                    console.log("封面图片已保存:", coverPath);
+                const chunks = [];
+                res.on("data", (c) => chunks.push(c));
+                res.on("end", () => {
+                    const buf = Buffer.concat(chunks);
+                    const isPng = buf.slice(0, 8).toString("hex") === "89504e470d0a1a0a";
+                    const finalPath = isPng ? pngPath : jpgPath;
+                    fs.writeFileSync(finalPath, buf);
+                    console.log(`封面图片已保存: ${finalPath} (${isPng ? "PNG" : "JPEG"}, ${buf.length} bytes)`);
                     resolve();
                 });
             })
