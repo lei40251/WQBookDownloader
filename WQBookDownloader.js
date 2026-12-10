@@ -523,47 +523,25 @@ async function runPdfOnly() {
         );
     }
 
-    // 保存登录状态
-    for (let pageNum = 1; pageNum <= totalPageNum; pageNum++) {
-        // 检查图片是否已经存在
-        const imagePath = `${dir}/image${pageNum}.png`;
-        if (fs.existsSync(imagePath)) {
-            console.log(`第 ${pageNum} 页截图已存在，跳过`);
-            continue;
-        }
+    // 截图单页：返回 true 表示成功落盘。第 1 页是封面占位，直接视为完成。
+    async function capturePage(pageNum) {
+        if (pageNum === 1) return true; // 封面由 image0 提供
 
-        console.log(`开始截图第 ${pageNum}/${totalPageNum} 页`);
-
-        // 滚动到目标页容器（兼容新旧选择器）
         const element = await findPageElement(pageNum);
         if (!element) {
-            console.log(`未找到第 ${pageNum} 页指定的元素`);
-            console.log("原因可能是页面尚未渲染、选择器再次变更，或当前账号仅有试读权限。");
-            await browser.close();
-            rl.close();
-            return;
+            console.log(`第 ${pageNum} 页未找到容器元素`);
+            return false;
         }
-
         await element.evaluate((e) =>
             e.scrollIntoView({ behavior: "instant", block: "center", inline: "nearest" })
         );
-        console.log(`已滚动到第 ${pageNum} 页`);
 
-        // 仅第 1 页是明确的“封面”占位容器，无分片图，快速跳过
-        if (pageNum === 1) {
-            console.log("第 1 页为封面占位容器，跳过（封面由 image0.jpg 提供）");
-            continue;
-        }
-
-        // 等待高清分片图片加载完成（新版 DOM：.plg 下 6 个 img 分片）
-        // 翻页过快时分片图注入会滞后，需要主动滚出滚入触发加载并充分等待
         let loaded = false;
         for (let attempt = 0; attempt < 60; attempt++) {
             const status = await element.evaluate((e) => {
                 const imgs = [...e.querySelectorAll(".plg img")];
                 return {
                     legacy: !!e.querySelector("uni-view uni-image img, uni-image"),
-                    count: imgs.length,
                     loaded:
                         imgs.length >= 6 &&
                         imgs.every((img) => img.complete && img.naturalWidth > 0),
@@ -571,7 +549,6 @@ async function runPdfOnly() {
             });
             loaded = status.loaded || status.legacy;
             if (loaded) break;
-            // 每 10 次尝试主动滚出再滚入，触发懒加载
             if (attempt > 0 && attempt % 10 === 0) {
                 await page.evaluate((n) => {
                     const el = document.querySelector(`.page-img-box[index="${n}"]`);
@@ -583,15 +560,53 @@ async function runPdfOnly() {
             }
             await sleep(500);
         }
-        if (!loaded) {
-            console.log(`第 ${pageNum} 页图片加载超时，跳过该页`);
-            continue;
-        }
-        await sleep(1200);
+        if (!loaded) return false;
 
+        await sleep(1200);
         await element.screenshot({ path: `${dir}/image${pageNum}.png` });
-        console.log(`第 ${pageNum} 页截图保存成功`);
+        return true;
     }
+
+    // 列出 2..totalPageNum 中尚未落盘的页码
+    function missingPages() {
+        const missing = [];
+        for (let n = 2; n <= totalPageNum; n++) {
+            if (!fs.existsSync(`${dir}/image${n}.png`)) missing.push(n);
+        }
+        return missing;
+    }
+
+    const MAX_RETRY_ROUNDS = 5;
+    let missing = missingPages();
+    let round = 0;
+    while (missing.length > 0 && round < MAX_RETRY_ROUNDS) {
+        round++;
+        console.log(`\n=== 第 ${round} 轮截图：待下载 ${missing.length} 页 ===`);
+        for (const pageNum of missing) {
+            // 单页异常（加载超时/容器缺失）只跳过该页，不影响其它页继续下载
+            const ok = await capturePage(pageNum);
+            if (ok) {
+                console.log(`第 ${pageNum} 页截图保存成功`);
+            } else {
+                console.log(`第 ${pageNum} 页本轮异常，已跳过，将在后续轮次重试`);
+            }
+        }
+        // 本轮所有页都过一遍后，以磁盘实际文件重新统计缺页，再进入下一轮
+        missing = missingPages();
+        if (missing.length > 0 && round < MAX_RETRY_ROUNDS) {
+            console.log(`本轮结束后仍缺 ${missing.length} 页（${missing.join(",")}），稍后自动重试...`);
+            await sleep(2000);
+        }
+    }
+
+    if (missing.length > 0) {
+        console.error(`\n经过 ${MAX_RETRY_ROUNDS} 轮重试仍缺少 ${missing.length} 页：${missing.join(",")}`);
+        console.error("为避免使用不完整图片生成 PDF，已中止。请检查登录状态/网络后重新运行（已下载的页会自动跳过）。");
+        await browser.close();
+        rl.close();
+        return;
+    }
+    console.log(`\n全部 ${totalPageNum} 页图片已就绪，开始生成 PDF。`);
 
     // 读取电子书的目录文件
     // https://wqbook.wqxuetang.com/deep/book/v1/catatree?bid=${bid}
