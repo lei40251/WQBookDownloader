@@ -12,6 +12,25 @@ var wq_domain = "wqbook.wqxuetang.com";
 // 仅生成 PDF 模式：node WQBookDownloader.js --pdf-only [bid]
 const PDF_ONLY = process.argv.includes("--pdf-only");
 
+// PDF 开本：通过 --page-format 指定，默认按原书 185x260mm
+// 可选：185x260（原书）、a4、a5、16k(185x260)、32k(130x184)、source（按图片像素/300DPI）
+function getPageFormat() {
+    const arg = process.argv.find((a) => a.startsWith("--page-format="));
+    const value = (arg ? arg.split("=")[1] : "185x260").trim().toLowerCase();
+    const formats = {
+        "185x260": [185, 260],
+        "16k": [185, 260],
+        a4: [210, 297],
+        a5: [148, 210],
+        "32k": [130, 184],
+    };
+    if (value === "source") return null;
+    if (formats[value]) return formats[value];
+    console.warn(`未知开本 ${value}，使用默认 185x260mm`);
+    return formats["185x260"];
+}
+const PAGE_FORMAT = getPageFormat();
+
 // 保存登录状态
 async function saveLoginState(page) {
     // 获取所有 cookies
@@ -113,6 +132,9 @@ const USERCONFIRMATION_BROWSER_OPTIONS = {
     args: ["--start-maximized"],
 };
 
+// 截图倍率：3 倍可将每页从 800x1103 提升到 2400x3309 像素
+const SCREENSHOT_SCALE = 3;
+
 const LAUNCH_USE_OLD_COOKIES = 0;
 const LAUNCH_LOGIN = 1;
 const LAUNCH_USE_NEW_COOKIES = 2;
@@ -150,12 +172,28 @@ async function buildPdfAndToc(bid, bookName, dir, forceRebuild = false) {
             const image = /\.jpe?g$/i.test(file)
                 ? await pdfDoc.embedJpg(imageBytes)
                 : await pdfDoc.embedPng(imageBytes);
-            const imagePage = pdfDoc.addPage([image.width, image.height]);
+            // 计算页面尺寸（pt）
+            let pageWidth;
+            let pageHeight;
+            if (PAGE_FORMAT) {
+                // 指定开本：毫米换算为 pt（1mm = 72/25.4 pt）
+                pageWidth = (PAGE_FORMAT[0] / 25.4) * 72;
+                pageHeight = (PAGE_FORMAT[1] / 25.4) * 72;
+            } else {
+                // source：按 300 DPI 换算，保留图片原始比例
+                pageWidth = (image.width / 300) * 72;
+                pageHeight = (image.height / 300) * 72;
+            }
+            const imagePage = pdfDoc.addPage([pageWidth, pageHeight]);
+            // 图片等比缩放居中，避免变形；留白来自开本与图片比例的微小差异
+            const scale = Math.min(pageWidth / image.width, pageHeight / image.height);
+            const drawWidth = image.width * scale;
+            const drawHeight = image.height * scale;
             imagePage.drawImage(image, {
-                x: 0,
-                y: 0,
-                width: image.width,
-                height: image.height,
+                x: (pageWidth - drawWidth) / 2,
+                y: (pageHeight - drawHeight) / 2,
+                width: drawWidth,
+                height: drawHeight,
             });
         }
         fs.writeFileSync(outputPdfPath, await pdfDoc.save());
@@ -331,10 +369,11 @@ async function runPdfOnly() {
             await innerBrowser.close();
             continue;
         } else {
-            // 设置视口大小，以确保获取的图片清晰
+            // 设置视口与高像素倍率，确保截图清晰（2400x3309 每页）
             await innerPage.setViewport({
                 width: 1200 * 2,
                 height: 2000 * 2,
+                deviceScaleFactor: SCREENSHOT_SCALE,
             });
             // 加载登录状态
             const cookiesLoaded = await loadLoginState(innerPage);
@@ -482,37 +521,42 @@ async function runPdfOnly() {
         );
         console.log(`已滚动到第 ${pageNum} 页`);
 
+        // 仅第 1 页是明确的“封面”占位容器，无分片图，快速跳过
+        if (pageNum === 1) {
+            console.log("第 1 页为封面占位容器，跳过（封面由 image0.jpg 提供）");
+            continue;
+        }
+
         // 等待高清分片图片加载完成（新版 DOM：.plg 下 6 个 img 分片）
-        // 第 1 页是“封面”占位容器，没有分片图，快速跳过
+        // 翻页过快时分片图注入会滞后，需要主动滚出滚入触发加载并充分等待
         let loaded = false;
-        let emptyContainer = false;
-        for (let attempt = 0; attempt < 40; attempt++) {
+        for (let attempt = 0; attempt < 60; attempt++) {
             const status = await element.evaluate((e) => {
                 const imgs = [...e.querySelectorAll(".plg img")];
-                if (imgs.length === 0) {
-                    return {
-                        loaded: !!e.querySelector("uni-view uni-image img, uni-image"),
-                        empty: true,
-                    };
-                }
                 return {
+                    legacy: !!e.querySelector("uni-view uni-image img, uni-image"),
+                    count: imgs.length,
                     loaded:
                         imgs.length >= 6 &&
                         imgs.every((img) => img.complete && img.naturalWidth > 0),
-                    empty: false,
                 };
             });
-            loaded = status.loaded;
-            emptyContainer = status.empty;
-            if (loaded || (emptyContainer && attempt >= 8)) break;
+            loaded = status.loaded || status.legacy;
+            if (loaded) break;
+            // 每 10 次尝试主动滚出再滚入，触发懒加载
+            if (attempt > 0 && attempt % 10 === 0) {
+                await page.evaluate((n) => {
+                    const el = document.querySelector(`.page-img-box[index="${n}"]`);
+                    if (el) {
+                        el.scrollIntoView({ block: "start" });
+                        el.scrollIntoView({ block: "center" });
+                    }
+                }, pageNum);
+            }
             await sleep(500);
         }
         if (!loaded) {
-            console.log(
-                emptyContainer
-                    ? `第 ${pageNum} 页为无图占位容器（封面项），跳过`
-                    : `第 ${pageNum} 页图片加载超时，跳过该页`
-            );
+            console.log(`第 ${pageNum} 页图片加载超时，跳过该页`);
             continue;
         }
         await sleep(1200);
