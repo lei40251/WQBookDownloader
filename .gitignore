@@ -7,6 +7,7 @@
 # !package-lock.json
 !README.md
 !add_toc.py
+!make_pdf.py
 !asserts
 !asserts/*
 !LICENSE
